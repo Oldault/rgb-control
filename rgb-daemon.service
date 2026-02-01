@@ -1,0 +1,12 @@
+[Unit]
+Description=RGB Control Auto Fan Daemon
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/rgb daemon start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

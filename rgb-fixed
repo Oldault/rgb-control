@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""
+Unified RGB Controller for Linux
+Controls: Corsair Commander Pro, Lighting Node Pro, H100i, HyperX RAM, ASUS AURA, Palit GPU
+"""
+
+import subprocess
+import sys
+import json
+import time
+import argparse
+import os
+import signal
+from pathlib import Path
+from typing import Optional
+from dataclasses import dataclass
+
+# Configuration
+CONFIG_DIR = Path.home() / ".config" / "rgb-control"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+PID_FILE = Path("/tmp/rgb-daemon.pid")
+
+# Color presets (off is handled separately as a command)
+COLORS = {
+    "red": "ff0000",
+    "green": "00ff00",
+    "blue": "0000ff",
+    "cyan": "00ffff",
+    "magenta": "ff00ff",
+    "yellow": "ffff00",
+    "orange": "ff8000",
+    "purple": "8000ff",
+    "pink": "ff0080",
+    "white": "ffffff",
+}
+
+# Fan curve: (temp_celsius, duty_percent)
+DEFAULT_FAN_CURVE = [
+    (30, 25),
+    (40, 30),
+    (50, 40),
+    (60, 55),
+    (70, 70),
+    (80, 85),
+    (90, 100),
+]
+
+@dataclass
+class Device:
+    name: str
+    type: str  # 'liquidctl', 'openrgb', 'palit'
+    id: Optional[str] = None
+
+
+def run_cmd(cmd: list[str], check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
+    """Run a command and return result."""
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=capture,
+            text=True,
+            check=check,
+        )
+        return result
+    except subprocess.CalledProcessError as e:
+        if capture:
+            print(f"Error running {' '.join(cmd)}: {e.stderr}", file=sys.stderr)
+        raise
+    except FileNotFoundError:
+        print(f"Command not found: {cmd[0]}", file=sys.stderr)
+        sys.exit(1)
+
+
+def check_dependencies():
+    """Check if required tools are installed."""
+    missing = []
+
+    for tool in ["liquidctl", "openrgb"]:
+        result = subprocess.run(["which", tool], capture_output=True)
+        if result.returncode != 0:
+            missing.append(tool)
+
+    if missing:
+        print(f"Missing dependencies: {', '.join(missing)}")
+        print("\nInstall with:")
+        print("  sudo pacman -S liquidctl")
+        print("  # openrgb should already be installed")
+        sys.exit(1)
+
+
+def detect_devices() -> list[Device]:
+    """Detect all RGB devices."""
+    devices = []
+
+    # Detect liquidctl devices
+    try:
+        result = run_cmd(["liquidctl", "list", "--json"], check=False)
+        if result.returncode == 0 and result.stdout.strip():
+            lc_devices = json.loads(result.stdout)
+            for dev in lc_devices:
+                devices.append(Device(
+                    name=dev.get("description", "Unknown"),
+                    type="liquidctl",
+                    id=str(dev.get("id", ""))
+                ))
+    except (json.JSONDecodeError, Exception) as e:
+        print(f"Warning: Could not parse liquidctl devices: {e}", file=sys.stderr)
+
+    # Detect OpenRGB devices
+    try:
+        result = run_cmd(["openrgb", "--list-devices"], check=False)
+        if result.returncode == 0:
+            lines = result.stdout.strip().split("\n")
+            current_id = None
+            for line in lines:
+                if line.startswith("Device"):
+                    # Extract device ID
+                    parts = line.split(":")
+                    if len(parts) >= 1:
+                        current_id = parts[0].replace("Device ", "").strip()
+                elif current_id is not None and line.strip() and not line.startswith(" "):
+                    # This is the device name
+                    devices.append(Device(
+                        name=line.strip(),
+                        type="openrgb",
+                        id=current_id
+                    ))
+                    current_id = None
+    except Exception as e:
+        print(f"Warning: Could not detect OpenRGB devices: {e}", file=sys.stderr)
+
+    return devices
+
+
+def get_cpu_temp() -> float:
+    """Get CPU temperature."""
+    # Try hwmon
+    hwmon_path = Path("/sys/class/hwmon")
+    if hwmon_path.exists():
+        for hwmon in hwmon_path.iterdir():
+            name_file = hwmon / "name"
+            if name_file.exists():
+                name = name_file.read_text().strip()
+                if name in ["k10temp", "coretemp", "zenpower"]:
+                    # Find temp input
+                    for temp_file in hwmon.glob("temp*_input"):
+                        try:
+                            temp = int(temp_file.read_text().strip()) / 1000
+                            return temp
+                        except (ValueError, IOError):
+                            continue
+
+    # Fallback to sensors command
+    try:
+        result = run_cmd(["sensors", "-j"], check=False)
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            for chip, values in data.items():
+                if "k10temp" in chip or "coretemp" in chip:
+                    for key, val in values.items():
+                        if isinstance(val, dict):
+                            for k, v in val.items():
+                                if "input" in k and isinstance(v, (int, float)):
+                                    return float(v)
+    except Exception:
+        pass
+
+    return 50.0  # Default fallback
+
+
+def get_liquid_temp() -> Optional[float]:
+    """Get liquid temperature from AIO."""
+    try:
+        result = run_cmd(["liquidctl", "status", "--json"], check=False)
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            for device in data:
+                for status in device.get("status", []):
+                    if "liquid" in status.get("key", "").lower() and "temp" in status.get("key", "").lower():
+                        return float(status.get("value", 0))
+    except Exception:
+        pass
+    return None
+
+
+def calculate_fan_duty(temp: float, curve: list[tuple[int, int]] = DEFAULT_FAN_CURVE) -> int:
+    """Calculate fan duty based on temperature and curve."""
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    if temp >= curve[-1][0]:
+        return curve[-1][1]
+
+    for i in range(len(curve) - 1):
+        t1, d1 = curve[i]
+        t2, d2 = curve[i + 1]
+        if t1 <= temp <= t2:
+            # Linear interpolation
+            ratio = (temp - t1) / (t2 - t1)
+            return int(d1 + ratio * (d2 - d1))
+
+    return 50  # Fallback
+
+
+def set_liquidctl_color(color_hex: str, device_match: Optional[str] = None):
+    """Set color on liquidctl devices."""
+    try:
+        # Initialize devices first
+        run_cmd(["liquidctl", "initialize", "--pump-mode", "balanced"], check=False)
+
+        # Get device list
+        result = run_cmd(["liquidctl", "list", "--json"], check=False)
+        if result.returncode != 0:
+            return
+
+        devices = json.loads(result.stdout)
+
+        for dev in devices:
+            desc = dev.get("description", "").lower()
+            dev_id = dev.get("id")
+
+            if device_match and device_match.lower() not in desc:
+                continue
+
+            # H100i - set LED
+            if "h100i" in desc or "h115i" in desc or "h150i" in desc:
+                if color_hex == "000000":
+                    run_cmd(["liquidctl", "-d", str(dev_id), "set", "led", "color", "off"], check=False)
+                else:
+                    run_cmd(["liquidctl", "-d", str(dev_id), "set", "led", "color", "fixed", color_hex], check=False)
+
+            # Commander Pro / Lighting Node - set all channels
+            if "commander" in desc or "lighting node" in desc:
+                for channel in ["led1", "led2", "led"]:
+                    if color_hex == "000000":
+                        run_cmd(["liquidctl", "-d", str(dev_id), "set", channel, "color", "off"], check=False)
+                    else:
+                        run_cmd(["liquidctl", "-d", str(dev_id), "set", channel, "color", "fixed", color_hex], check=False)
+
+    except Exception as e:
+        print(f"liquidctl error: {e}", file=sys.stderr)
+
+
+def set_openrgb_color(color_hex: str, device_id: Optional[str] = None):
+    """Set color on OpenRGB devices."""
+    try:
+        cmd = ["openrgb", "--color", color_hex]
+        if device_id is not None:
+            cmd.extend(["--device", str(device_id)])
+        run_cmd(cmd, check=False)
+    except Exception as e:
+        print(f"OpenRGB error: {e}", file=sys.stderr)
+
+
+def set_palit_color(color_hex: str):
+    """Set color on Palit GPU (if palit_rgb is available)."""
+    palit_paths = [
+        Path.home() / "palit_rgb" / "palit_rgb",
+        Path("/usr/local/bin/palit_rgb"),
+        Path.home() / "rgb-control" / "palit_rgb",
+    ]
+
+    for palit_path in palit_paths:
+        if palit_path.exists():
+            try:
+                if color_hex == "000000":
+                    run_cmd([str(palit_path), "--off"], check=False)
+                else:
+                    run_cmd([str(palit_path), "--color", color_hex], check=False)
+                return
+            except Exception:
+                pass
+
+
+def set_fan_speed(duty: int, device_match: Optional[str] = None):
+    """Set fan speed on Commander Pro."""
+    try:
+        result = run_cmd(["liquidctl", "list", "--json"], check=False)
+        if result.returncode != 0:
+            return
+
+        devices = json.loads(result.stdout)
+
+        for dev in devices:
+            desc = dev.get("description", "").lower()
+            dev_id = dev.get("id")
+
+            if device_match and device_match.lower() not in desc:
+                continue
+
+            if "commander" in desc:
+                # Set all fan channels
+                for i in range(1, 7):  # Commander Pro has 6 fan headers
+                    run_cmd([
+                        "liquidctl", "-d", str(dev_id),
+                        "set", f"fan{i}", "speed", str(duty)
+                    ], check=False)
+
+    except Exception as e:
+        print(f"Fan speed error: {e}", file=sys.stderr)
+
+
+def get_status() -> dict:
+    """Get status of all devices."""
+    status = {
+        "cpu_temp": get_cpu_temp(),
+        "liquid_temp": get_liquid_temp(),
+        "devices": [],
+        "fans": [],
+    }
+
+    # Get liquidctl status
+    try:
+        result = run_cmd(["liquidctl", "status", "--json"], check=False)
+        if result.returncode == 0:
+            data = json.loads(result.stdout)
+            for device in data:
+                dev_status = {
+                    "name": device.get("description", "Unknown"),
+                    "type": "liquidctl",
+                    "readings": {}
+                }
+                for reading in device.get("status", []):
+                    key = reading.get("key", "")
+                    value = reading.get("value", "")
+                    unit = reading.get("unit", "")
+                    dev_status["readings"][key] = f"{value} {unit}".strip()
+
+                    # Extract fan speeds
+                    if "fan" in key.lower() and "rpm" in unit.lower():
+                        status["fans"].append({
+                            "name": key,
+                            "rpm": value,
+                            "device": device.get("description", "")
+                        })
+
+                status["devices"].append(dev_status)
+    except Exception:
+        pass
+
+    return status
+
+
+def print_status():
+    """Print formatted status."""
+    status = get_status()
+
+    print("\n" + "=" * 50)
+    print("  RGB CONTROL STATUS")
+    print("=" * 50)
+
+    print(f"\n  CPU Temperature:    {status['cpu_temp']:.1f}°C")
+    if status['liquid_temp']:
+        print(f"  Liquid Temperature: {status['liquid_temp']:.1f}°C")
+
+    if status['fans']:
+        print("\n  Fan Speeds:")
+        for fan in status['fans']:
+            print(f"    {fan['name']}: {fan['rpm']} RPM")
+
+    if status['devices']:
+        print("\n  Devices:")
+        for dev in status['devices']:
+            print(f"    - {dev['name']} ({dev['type']})")
+
+    # Calculate recommended fan duty
+    temp = status['liquid_temp'] or status['cpu_temp']
+    recommended_duty = calculate_fan_duty(temp)
+    print(f"\n  Recommended fan duty: {recommended_duty}% (based on {temp:.1f}°C)")
+
+    print("=" * 50 + "\n")
+
+
+def cmd_set_color(args):
+    """Handle color command."""
+    color = args.color.lower()
+    color_hex = COLORS.get(color, color.lstrip("#"))
+
+    # Validate hex color
+    if len(color_hex) != 6 or not all(c in "0123456789abcdef" for c in color_hex):
+        print(f"Invalid color: {args.color}")
+        print(f"Use a color name ({', '.join(COLORS.keys())}) or hex code (ff0000)")
+        sys.exit(1)
+
+    print(f"Setting all RGB to #{color_hex}...")
+
+    # Set on all backends
+    set_liquidctl_color(color_hex)
+    set_openrgb_color(color_hex)
+    set_palit_color(color_hex)
+
+    if args.fans is not None:
+        print(f"Setting fans to {args.fans}%...")
+        set_fan_speed(args.fans)
+
+    print("Done!")
+
+
+def cmd_off(args):
+    """Turn off all RGB."""
+    print("Turning off all RGB...")
+    set_liquidctl_color("000000")
+    set_openrgb_color("000000")
+    set_palit_color("000000")
+    print("Done!")
+
+
+def cmd_status(args):
+    """Show status."""
+    print_status()
+
+
+def cmd_fans(args):
+    """Set fan speed."""
+    if args.speed == "auto":
+        temp = get_liquid_temp() or get_cpu_temp()
+        duty = calculate_fan_duty(temp)
+        print(f"Auto mode: {temp:.1f}°C -> {duty}% duty")
+        set_fan_speed(duty)
+    else:
+        duty = int(args.speed)
+        if not 0 <= duty <= 100:
+            print("Fan speed must be 0-100")
+            sys.exit(1)
+        print(f"Setting fans to {duty}%...")
+        set_fan_speed(duty)
+    print("Done!")
+
+
+def cmd_devices(args):
+    """List detected devices."""
+    print("\nDetecting devices...\n")
+    devices = detect_devices()
+
+    if not devices:
+        print("No devices detected!")
+        print("\nMake sure you have proper permissions. Try:")
+        print("  sudo rgb devices")
+        return
+
+    print(f"Found {len(devices)} device(s):\n")
+    for i, dev in enumerate(devices):
+        print(f"  [{i}] {dev.name}")
+        print(f"      Type: {dev.type}, ID: {dev.id}")
+    print()
+
+
+def daemon_loop():
+    """Main daemon loop for auto fan control."""
+    print("Starting RGB daemon with auto fan control...")
+    print("Fan curve:", DEFAULT_FAN_CURVE)
+    print("Press Ctrl+C to stop\n")
+
+    # Write PID file
+    PID_FILE.write_text(str(os.getpid()))
+
+    last_duty = -1
+
+    try:
+        while True:
+            temp = get_liquid_temp() or get_cpu_temp()
+            duty = calculate_fan_duty(temp)
+
+            # Only update if duty changed significantly
+            if abs(duty - last_duty) >= 3:
+                set_fan_speed(duty)
+                print(f"[{time.strftime('%H:%M:%S')}] Temp: {temp:.1f}°C -> Fans: {duty}%")
+                last_duty = duty
+
+            time.sleep(5)
+
+    except KeyboardInterrupt:
+        print("\nDaemon stopped.")
+    finally:
+        if PID_FILE.exists():
+            PID_FILE.unlink()
+
+
+def cmd_daemon(args):
+    """Start or stop daemon."""
+    if args.action == "start":
+        if PID_FILE.exists():
+            pid = int(PID_FILE.read_text())
+            print(f"Daemon may already be running (PID {pid})")
+            print("Use 'rgb daemon stop' first")
+            return
+        daemon_loop()
+    elif args.action == "stop":
+        if PID_FILE.exists():
+            pid = int(PID_FILE.read_text())
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f"Stopped daemon (PID {pid})")
+            except ProcessLookupError:
+                print("Daemon not running, cleaning up PID file")
+            PID_FILE.unlink()
+        else:
+            print("Daemon not running")
+    elif args.action == "status":
+        if PID_FILE.exists():
+            pid = int(PID_FILE.read_text())
+            try:
+                os.kill(pid, 0)  # Check if process exists
+                print(f"Daemon running (PID {pid})")
+            except ProcessLookupError:
+                print("Daemon not running (stale PID file)")
+        else:
+            print("Daemon not running")
+
+
+def cmd_init(args):
+    """Initialize all devices."""
+    print("Initializing devices...")
+
+    # Initialize liquidctl devices
+    run_cmd(["liquidctl", "initialize", "--pump-mode", "balanced"], check=False)
+
+    print("Done! Devices initialized.")
+    print("\nDetected devices:")
+    cmd_devices(args)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Unified RGB Controller",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"""
+Colors: {', '.join(COLORS.keys())} (or hex like ff0000)
+
+Examples:
+  rgb red                 # All RGB red
+  rgb blue --fans 50      # Blue RGB, 50% fans
+  rgb off                 # Turn off all RGB
+  rgb status              # Show temps and fan speeds
+  rgb fans auto           # Auto fan speed based on temp
+  rgb fans 70             # Set fans to 70%
+  rgb daemon start        # Start auto fan control daemon
+        """
+    )
+
+    subparsers = parser.add_subparsers(dest="command", help="Command")
+
+    # Color command (default if just color name given)
+    color_parser = subparsers.add_parser("set", help="Set RGB color")
+    color_parser.add_argument("color", help="Color name or hex code")
+    color_parser.add_argument("--fans", "-f", type=int, help="Also set fan speed (0-100)")
+    color_parser.set_defaults(func=cmd_set_color)
+
+    # Shortcut: allow 'rgb red' instead of 'rgb set red'
+    for color in COLORS.keys():
+        p = subparsers.add_parser(color, help=f"Set all RGB to {color}")
+        p.add_argument("--fans", "-f", type=int, help="Also set fan speed (0-100)")
+        p.set_defaults(func=lambda args, c=color: cmd_set_color(argparse.Namespace(color=c, fans=args.fans)))
+
+    # Off command
+    off_parser = subparsers.add_parser("off", help="Turn off all RGB")
+    off_parser.set_defaults(func=cmd_off)
+
+    # Status command
+    status_parser = subparsers.add_parser("status", help="Show device status")
+    status_parser.set_defaults(func=cmd_status)
+
+    # Fans command
+    fans_parser = subparsers.add_parser("fans", help="Set fan speed")
+    fans_parser.add_argument("speed", help="Speed (0-100) or 'auto'")
+    fans_parser.set_defaults(func=cmd_fans)
+
+    # Devices command
+    devices_parser = subparsers.add_parser("devices", help="List detected devices")
+    devices_parser.set_defaults(func=cmd_devices)
+
+    # Init command
+    init_parser = subparsers.add_parser("init", help="Initialize all devices")
+    init_parser.set_defaults(func=cmd_init)
+
+    # Daemon command
+    daemon_parser = subparsers.add_parser("daemon", help="Auto fan control daemon")
+    daemon_parser.add_argument("action", choices=["start", "stop", "status"], help="Daemon action")
+    daemon_parser.set_defaults(func=cmd_daemon)
+
+    args = parser.parse_args()
+
+    if args.command is None:
+        parser.print_help()
+        sys.exit(0)
+
+    # Check dependencies (except for help)
+    if args.command not in [None]:
+        check_dependencies()
+
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
