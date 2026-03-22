@@ -299,11 +299,13 @@ def set_fan_speed(duty: int, device_match: Optional[str] = None):
                 continue
 
             if "commander" in desc:
+                # Initialize before setting fans (required by liquidctl)
+                run_cmd(["liquidctl", "-d", str(dev_id), "initialize"], check=False)
                 # Set all fan channels
                 for i in range(1, 7):  # Commander Pro has 6 fan headers
                     run_cmd([
                         "liquidctl", "-d", str(dev_id),
-                        "set", f"fan{i}", "speed", str(duty)
+                        "set", f"fan{i}", "speed", "fixed", str(duty)
                     ], check=False)
 
     except Exception as e:
@@ -411,7 +413,7 @@ def set_all_rgb_parallel(color_hex: str):
                 run_cmd(["liquidctl", "-m", "Lighting Node", "set", channel, "color", "fixed", color_hex], False)
 
     def run_liquidctl_commander():
-        run_cmd(["liquidctl", "-m", "Commander Pro", "initialize"], False)
+        # NOTE: Do NOT initialize Commander Pro here — it resets fan profiles to 100%
         # Clear accumulated effects first to prevent "too many effects" error
         run_cmd(["liquidctl", "-m", "Commander Pro", "set", "led1", "color", "clear"], False)
         run_cmd(["liquidctl", "-m", "Commander Pro", "set", "led2", "color", "clear"], False)
